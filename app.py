@@ -71,7 +71,12 @@ def print_results(label, results):
             print(f"    Guidance: {record['body']}")
 
 
-def investigate(query, ai=False):
+def investigate(query, ai=False, *, provider=None):
+    selected = provider if provider is not None else ("openai" if ai else "offline")
+    if selected not in {"offline", "openai", "meta"}:
+        raise ValueError("Choose offline, openai, or meta.")
+    if ai and selected != "openai":
+        raise ValueError("--ai is an OpenAI alias; choose one provider.")
     incidents = load_json("incidents.json")
     runbooks = load_json("runbooks.json")
     print(f"\nQuestion: {query}")
@@ -79,7 +84,7 @@ def investigate(query, ai=False):
     runbook_results = retrieve(query, runbooks)
     print_results("Relevant incident evidence:", incident_results)
     print_results("Relevant runbook guidance:", runbook_results)
-    if ai:
+    if selected != "offline":
         from ai_answer import AIAnswerError, generate_answer
 
         try:
@@ -87,6 +92,7 @@ def investigate(query, ai=False):
                 query,
                 [record for _, record in incident_results],
                 [record for _, record in runbook_results],
+                provider=selected,
             ))
         except AIAnswerError as error:
             print(f"\nAI answer unavailable: {error} Showing offline evidence above.")
@@ -96,7 +102,11 @@ def investigate(query, ai=False):
 def main():
     parser = argparse.ArgumentParser(description="Retrieve incident evidence; optionally generate an AI answer.")
     parser.add_argument("--ai", action="store_true", help="Send question and retrieved evidence to OpenAI")
+    parser.add_argument("--provider", choices=["offline", "openai", "meta"],
+                        help="Answer mode (default: offline); --ai is an OpenAI shortcut")
     args = parser.parse_args()
+    if args.ai and args.provider not in (None, "openai"):
+        parser.error("--ai selects OpenAI; do not combine it with another provider.")
     print("Incident Triage Assistant — evidence retrieval prototype")
     print("Enter a question, or type 'quit' to exit. Try: Why did 5xx errors increase after the deployment?")
     while True:
@@ -109,7 +119,7 @@ def main():
             print("Goodbye.")
             break
         if query:
-            investigate(query, ai=args.ai)
+            investigate(query, ai=args.ai, provider=args.provider)
 
 
 if __name__ == "__main__":

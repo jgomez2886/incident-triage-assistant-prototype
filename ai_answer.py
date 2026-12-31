@@ -4,10 +4,17 @@ import json
 import logging
 import os
 import re
+import time
 
 
 class AIAnswerError(Exception):
     """An AI answer could not be generated or safely displayed."""
+
+    def __init__(self, message, *, error_code="generation_failed"):
+        super().__init__(message)
+        self.error_code = error_code
+        self.latency_seconds = None
+        self.usage = None
 
 
 LOGGER = logging.getLogger(__name__)
@@ -35,7 +42,7 @@ class AIAnswerValidationError(AIAnswerError):
     def __init__(self, validation_code):
         self.validation_code = validation_code
         self.validation_category = VALIDATION_CATEGORIES[validation_code]
-        super().__init__(VALIDATION_MESSAGE)
+        super().__init__(VALIDATION_MESSAGE, error_code="validation_failed")
         LOGGER.debug(
             "AI answer validation failed: category=%s code=%s",
             self.validation_category, self.validation_code,
@@ -137,33 +144,111 @@ def render_answer(raw, incidents, runbooks):
         raise AIAnswerValidationError("invalid_answer_format") from None
 
 
-def generate_answer(query, incidents, runbooks):
+PROVIDERS = {
+    "openai": {
+        "label": "OpenAI", "key_env": "OPENAI_API_KEY", "model_env": "OPENAI_MODEL",
+        "base_url": "https://api.openai.com/v1", "default_model": "",
+    },
+    "meta": {
+        "label": "Meta", "key_env": "META_API_KEY", "model_env": "META_MODEL",
+        "base_url": "https://api.meta.ai/v1", "default_model": "muse-spark-1.3",
+    },
+}
+NO_EVIDENCE = "Retrieved evidence is insufficient to answer this question. No matching evidence was found; no API request was made."
+DEFAULT_MAX_OUTPUT_TOKENS = 4096
+
+
+def response_usage(response):
+    """Keep numeric usage only; absent or inconsistent values remain unknown."""
+    usage = getattr(response, "usage", None)
+
+    def count(obj, name):
+        value = getattr(obj, name, None)
+        return value if type(value) is int and value >= 0 else None
+
+    values = {key: count(usage, key) for key in ("input_tokens", "output_tokens", "total_tokens")}
+    values["cached_input_tokens"] = count(getattr(usage, "input_tokens_details", None), "cached_tokens")
+    values["reasoning_tokens"] = count(getattr(usage, "output_tokens_details", None), "reasoning_tokens")
+    for detail, total in (("cached_input_tokens", "input_tokens"), ("reasoning_tokens", "output_tokens")):
+        if values[detail] is not None and (values[total] is None or values[detail] > values[total]):
+            values[detail] = None
+    return values
+
+
+def generate_answer_with_metadata(query, incidents, runbooks, *, provider="openai",
+                                  max_output_tokens=DEFAULT_MAX_OUTPUT_TOKENS):
+    """One explicit, stateless request; shared validation for both providers."""
+    if provider not in PROVIDERS:
+        raise AIAnswerError("Choose OpenAI or Meta for AI generation.", error_code="invalid_provider")
+    if type(max_output_tokens) is not int or not 16 <= max_output_tokens <= 8192:
+        raise AIAnswerError("Output token limit must be between 16 and 8192.", error_code="invalid_configuration")
     if not incidents and not runbooks:
-        return "Retrieved evidence is insufficient to answer this question. No matching evidence was found; no API request was made."
-    api_key = os.environ.get("OPENAI_API_KEY", "").strip()
-    model = os.environ.get("OPENAI_MODEL", "").strip()
+        return {"answer": NO_EVIDENCE, "provider": provider, "model": None,
+                "api_called": False, "latency_seconds": None, "usage": None}
+    config = PROVIDERS[provider]
+    label = config["label"]
+    api_key = os.environ.get(config["key_env"], "").strip()
+    model = os.environ.get(config["model_env"], config["default_model"]).strip()
     if not api_key or not model:
-        raise AIAnswerError("Set OPENAI_API_KEY and OPENAI_MODEL to enable AI mode.")
+        raise AIAnswerError(
+            f"Set {config['key_env']} and {config['model_env']} to enable {label} mode.",
+            error_code="missing_configuration",
+        )
     try:
         from openai import OpenAI, OpenAIError
     except ImportError:
-        raise AIAnswerError("Install the optional dependency with pip install -r requirements.txt.") from None
+        raise AIAnswerError("Install the optional dependency with pip install -r requirements.txt.",
+                            error_code="missing_dependency") from None
     payload = {"question": query, "incidents": incidents, "runbooks": runbooks}
+    started = time.perf_counter()
     try:
-        with OpenAI(api_key=api_key, timeout=30.0, max_retries=0) as client:
+        # Explicit per-client endpoints prevent OPENAI_BASE_URL from routing Meta keys.
+        with OpenAI(api_key=api_key, base_url=config["base_url"], timeout=30.0, max_retries=0) as client:
             response = client.responses.create(
                 model=model,
                 instructions=INSTRUCTIONS,
                 input=json.dumps(payload, ensure_ascii=False),
                 store=False,
+                max_output_tokens=max_output_tokens,
                 text={"format": {
                     "type": "json_schema", "name": "incident_triage_answer", "strict": True,
                     "schema": answer_schema([record["id"] for record in incidents + runbooks]),
                 }},
             )
-    except OpenAIError:
+    except OpenAIError as error:
         # Do not print exception bodies: they can expose request data or credentials.
-        raise AIAnswerError("OpenAI request failed. Check configuration, model support, and connectivity.") from None
-    if response.status != "completed" or not response.output_text:
-        raise AIAnswerError("OpenAI returned an incomplete answer or declined the request.")
-    return render_answer(response.output_text, incidents, runbooks)
+        status = getattr(error, "status_code", None)
+        if status == 429:
+            code, message = "rate_limited", f"{label} rate limit reached. Wait before submitting again."
+        elif status in (401, 403):
+            code, message = "authentication_failed", f"{label} authentication or access failed. Check your local configuration."
+        elif type(error).__name__ == "APITimeoutError" or isinstance(error, TimeoutError):
+            code, message = "timeout", f"{label} request timed out. Submit again when ready."
+        else:
+            code, message = "api_error", f"{label} request failed. Check configuration, model support, and connectivity."
+        failure = AIAnswerError(message, error_code=code)
+        failure.latency_seconds = time.perf_counter() - started
+        raise failure from None
+    elapsed = time.perf_counter() - started
+    usage = response_usage(response)
+    try:
+        try:
+            raw = getattr(response, "output_text", None)
+        except (AttributeError, TypeError, ValueError):
+            # SDK convenience properties can fail on a malformed response body.
+            raise AIAnswerError(f"{label} returned an invalid response.", error_code="invalid_response") from None
+        if getattr(response, "status", None) != "completed" or not isinstance(raw, str) or not raw.strip():
+            raise AIAnswerError(f"{label} returned an incomplete answer or declined the request.",
+                                error_code="incomplete_response")
+        rendered = render_answer(raw, incidents, runbooks)
+    except AIAnswerError as error:
+        # Numeric measurements survive validation failure; rejected content does not.
+        error.latency_seconds, error.usage = elapsed, usage
+        raise
+    return {"answer": rendered, "provider": provider, "model": model,
+            "api_called": True, "latency_seconds": elapsed, "usage": usage}
+
+
+def generate_answer(query, incidents, runbooks, *, provider="openai"):
+    """Preserve the original string-returning API for the CLI and UI."""
+    return generate_answer_with_metadata(query, incidents, runbooks, provider=provider)["answer"]

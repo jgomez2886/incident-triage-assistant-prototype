@@ -64,11 +64,11 @@ def show_workspace():
             "Incident question", height=120,
             placeholder="Why did 5xx errors increase after deployment?",
         )
-        use_ai = st.checkbox(
-            "Generate AI answer", value=False,
-            help="On submission, sends your question and retrieved evidence to OpenAI.",
+        provider = st.selectbox(
+            "Answer mode", ["Offline", "OpenAI", "Meta"], index=0,
+            help="AI runs only when you submit. Offline makes no model API request.",
         )
-        st.caption("AI is optional. When enabled, submitting sends your question and only the retrieved evidence to the OpenAI API.")
+        st.caption("OpenAI or Meta: submitting sends your question and retrieved fictional evidence to the selected provider, with grounding instructions and an output schema.")
         submitted = st.form_submit_button("Investigate", type="primary", use_container_width=True)
 
     if not submitted:
@@ -80,12 +80,13 @@ def show_workspace():
 
     incidents = retrieve(question, load_json("incidents.json"))
     runbooks = retrieve(question, load_json("runbooks.json"))
-    if use_ai:
+    if provider != "Offline":
         from ai_answer import AIAnswerError, generate_answer
 
         st.divider()
         with st.container(border=False, width=1000, key="answer_panel"):
             st.subheader("AI-generated answer")
+            st.caption(f"Provider: {provider}")
             st.caption("Grounded in retrieved sources. Review unconfirmed explanations and evidence limitations before drawing conclusions.")
             try:
                 with st.spinner("Preparing answer…"):
@@ -93,6 +94,7 @@ def show_workspace():
                         question,
                         [record for _, record in incidents],
                         [record for _, record in runbooks],
+                        provider=provider.lower(),
                     )
                 st.markdown(style_answer_headings(answer), unsafe_allow_html=False)
             except AIAnswerError as error:

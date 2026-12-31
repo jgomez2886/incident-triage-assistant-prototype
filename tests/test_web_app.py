@@ -18,7 +18,7 @@ class WebAppTests(unittest.TestCase):
         self.ui.columns.side_effect = lambda *args, **kwargs: [contextlib.nullcontext(), contextlib.nullcontext()]
         self.ui.spinner.return_value = contextlib.nullcontext()
         self.ui.text_area.return_value = "Why are requests returning 429?"
-        self.ui.checkbox.return_value = False
+        self.ui.selectbox.return_value = "Offline"
         self.ui.form_submit_button.return_value = True
         with patch.dict(sys.modules, {"streamlit": self.ui}):
             self.web = runpy.run_path(str(ROOT / "web_app.py"))
@@ -29,7 +29,7 @@ class WebAppTests(unittest.TestCase):
 
     def test_no_generation_before_submit_even_when_checked(self):
         self.ui.form_submit_button.return_value = False
-        self.ui.checkbox.return_value = True
+        self.ui.selectbox.return_value = "OpenAI"
         with patch("ai_answer.generate_answer") as generate:
             self.main()
         generate.assert_not_called()
@@ -39,7 +39,8 @@ class WebAppTests(unittest.TestCase):
         with patch("ai_answer.generate_answer") as generate:
             self.main()
         generate.assert_not_called()
-        self.assertFalse(self.ui.checkbox.call_args.kwargs["value"])
+        self.assertEqual(self.ui.selectbox.call_args.kwargs["index"], 0)
+        self.assertEqual(self.ui.selectbox.call_args.args[1], ["Offline", "OpenAI", "Meta"])
         text = self.displayed_text()
         self.assertIn("[INC-1088]", text)
         self.assertIn("[RB-THROTTLING-429]", text)
@@ -56,7 +57,7 @@ class WebAppTests(unittest.TestCase):
         self.ui.html.assert_called_once_with(ROOT / ".streamlit" / "workspace.css")
 
     def test_ai_submission_uses_only_retrieved_records(self):
-        self.ui.checkbox.return_value = True
+        self.ui.selectbox.return_value = "OpenAI"
         with patch("ai_answer.generate_answer", return_value="Mocked cited answer") as generate:
             self.main()
         query, incidents, runbooks = generate.call_args.args
@@ -72,14 +73,34 @@ class WebAppTests(unittest.TestCase):
 
     def test_blank_question_never_generates(self):
         self.ui.text_area.return_value = "  "
-        self.ui.checkbox.return_value = True
+        self.ui.selectbox.return_value = "OpenAI"
         with patch("ai_answer.generate_answer") as generate:
             self.main()
         generate.assert_not_called()
         self.ui.info.assert_called_once()
 
+    def test_meta_selection_routes_only_after_submission(self):
+        self.ui.selectbox.return_value = "Meta"
+        self.ui.form_submit_button.return_value = False
+        with patch("ai_answer.generate_answer", return_value="Meta answer") as generate:
+            self.main()
+            generate.assert_not_called()
+            self.ui.form_submit_button.return_value = True
+            self.main()
+        generate.assert_called_once()
+        self.assertEqual(generate.call_args.kwargs["provider"], "meta")
+        self.ui.markdown.assert_called_once_with("Meta answer", unsafe_allow_html=False)
+
+    def test_meta_failure_preserves_evidence(self):
+        self.ui.selectbox.return_value = "Meta"
+        with patch("ai_answer.generate_answer", side_effect=AIAnswerError("Meta unavailable")):
+            self.main()
+        self.assertIn("[INC-1088]", self.displayed_text())
+        self.assertIn("[RB-THROTTLING-429]", self.displayed_text())
+        self.assertIn("Showing offline evidence below", self.ui.info.call_args.args[0])
+
     def test_failure_preserves_evidence(self):
-        self.ui.checkbox.return_value = True
+        self.ui.selectbox.return_value = "OpenAI"
         with patch("ai_answer.generate_answer", side_effect=AIAnswerError("Request failed")):
             self.main()
         self.assertIn("[INC-1088]", self.displayed_text())
@@ -88,7 +109,7 @@ class WebAppTests(unittest.TestCase):
 
     def test_no_evidence_uses_local_insufficient_message(self):
         self.ui.text_area.return_value = "Is there evidence of a database failure?"
-        self.ui.checkbox.return_value = True
+        self.ui.selectbox.return_value = "OpenAI"
         with patch.dict(sys.modules, {"openai": None}):
             self.main()
         self.assertEqual(self.ui.info.call_count, 2)
